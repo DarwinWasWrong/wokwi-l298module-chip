@@ -1,733 +1,444 @@
-
-// Wokwi Custom Chip - For docs and examples see:
-// https://docs.wokwi.com/chips-api/getting-started
+// L298N dual H-bridge - Wokwi custom chip
 //
-// SPDX-License-Identifier: MIT
-// Copyright 2023 Darwin WasWrong
-// src/L298-module.chip.c
-
-// thanks to
-// Maverick - for saving my mind with PWM
+// Pins (must match moduleLN298.chip.json):
+//   ENA IN1 IN2 M1 M2  ENA_5V   (channel A)
+//   ENB IN3 IN4 M3 M4  ENB_5V   (channel B)
+//   VCC GND MOTOR_V
 //
-// https://notisrac.github.io/FileToCArray/
-// for the conversion for images
+// Behaviour (matches the real module):
+//   EN low / 0 % duty      -> both outputs 0 V
+//   IN1=H IN2=L            -> M1 = V * duty, M2 = 0   (forward)
+//   IN1=L IN2=H            -> M1 = 0, M2 = V * duty   (reverse)
+//   IN1 == IN2, EN on      -> BRAKE: both outputs = V (motor terminals shorted)
+//                             (shown as a full red bar on the motor chip)
 //
+// ENA can be: jumpered to ENA_5V, held HIGH/LOW with digitalWrite,
+// or driven with PWM (analogWrite / ledc). A steady level is detected by
+// a watchdog timer (no edges for PWM_TIMEOUT_NS) and treated as 100 % / 0 %.
+//
+// Display: the chip draws an L298N board picture (needs "display" in
+// moduleLN298.chip.json, 100 x 70). Live indicators:
+//   - header pins ENA IN1 IN2 IN3 IN4 ENB light green when high
+//   - per channel: LED + level bar (green fwd, yellow rev, red brake)
+//
+// Controls "jumperENA" / "jumperENB" (0 or 1, default 0) fit the enable
+// jumper: 1 = EN tied to 5 V on the board (always enabled, full speed, the
+// Arduino's EN pin is ignored); 0 = jumper removed, EN follows the Arduino.
+// On the board picture each jumper sits where it does on the real module,
+// on the end of the ENA..ENB header: a black cap over EN + 5V when fitted,
+// two bare pins when removed.
+//
+// Attribute "supplyVoltage" (default 12 V) is the motor supply.
+// Attribute "voltageDrop"   (default 2 V) is the loss across the bridge.
+// Output at 100 % duty = supplyVoltage - voltageDrop (never below 0).
+// Set them in diagram.json  "attrs": { "supplyVoltage": "9", "voltageDrop": "2" }
+// or with the sliders defined in moduleLN298.chip.json "controls".
+//
+// Changes (2026-12):
+//   - pin names now match moduleLN298.chip.json (ENA_5V, ENB_5V, VCC, GND, MOTOR_V)
+//   - a new drive direction is only entered while EN is actually high, like
+//     brake already was. Fixes a full-power reverse glitch on brake -> coast:
+//     EN went low, then IN1 went low a moment before IN2, and the old 100 %
+//     duty (kept until the 50 ms watchdog) drove the motor in reverse.
 
 #include "wokwi-api.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include "graphics.h"
-#define BOARD_HEIGHT 100
-#define BOARD_WIDTH 100
+#include <stdbool.h>
+#include <stdint.h>
 
+#define DEFAULT_SUPPLY_V 12.0f        // motor supply voltage
+#define DEFAULT_DROP_V    2.0f        // typical L298N bridge loss
+#define WATCHDOG_US     10000         // watchdog period: 10 ms
+#define PWM_TIMEOUT_NS  50000000ULL   // no EN edge for 50 ms => steady level
 
+typedef struct rgba { uint8_t r, g, b, a; } rgba_t;
 
-
-
-
-
-
-
-// the various states the channel can be in
-const char drive_state[][17]=
-{
-  "Backward       ",
-  "Forward        ", 
-  "Brake Stop     ",
-  "Free Stop      "
-  };
-
-// basic RGBA color
-typedef struct {
-  uint8_t r;
-  uint8_t g;
-  uint8_t b;
-  uint8_t a;
-} rgba_t;
+struct chip_state;
 
 typedef struct {
-  
-  //Module Pins
-  // channel A
-  pin_t pin_IN1;
-  pin_t pin_IN2;
-  pin_t pin_ENA;
-  pin_t pin_ENA_5v;   // 5V for enable
-// Channel B
-  pin_t pin_IN3;
-  pin_t pin_IN4;
-  pin_t pin_ENB;
-  pin_t pin_ENB_5v;  // 5V for enable
- 
+  struct chip_state *chip;   // owner, for drawing
+  uint8_t side;              // 0 = channel A (left), 1 = channel B (right)
+  const char *name;
+  pin_t en, in_a, in_b, out_a, out_b;
 
+  bool     have_rise, have_fall;
+  uint64_t last_rise, last_fall, last_edge;
+  uint64_t high_ns, low_ns;
 
-// powers and ground
-  pin_t pin_VCC;
-  pin_t pin_GND;
-  pin_t pin_Motor_V;
+  uint32_t supply_attr;  // "supplyVoltage" attribute handle
+  uint32_t drop_attr;    // "voltageDrop" attribute handle
+  uint32_t jumper_attr;  // "jumperENA" / "jumperENB": 1 = jumper fitted
+  bool     jumper_was;   // jumper state seen at the last watchdog tick
 
-  // start of timing checks for the PWM
-  uint8_t  use_PWM_ENA; //  pwm used
-  uint8_t  use_PWM_ENB; //  pwm used
-// Channel A  
-  uint32_t  high_ENA;
-  uint32_t  low_ENA;
-  uint32_t  previous_high_ENA;
-  uint32_t  previous_low_ENA;
-  uint32_t  high_time_ENA;
-  uint32_t  low_time_ENA;
-// Channel B
-  uint32_t  high_ENB;
-  uint32_t  low_ENB;
-  uint32_t  previous_high_ENB;
-  uint32_t  previous_low_ENB;
-  uint32_t  high_time_ENB;
-  uint32_t  low_time_ENB;
+  int   duty;       // 0..100 %
+  int   last_duty;  // last value written to the outputs
+  float last_v;     // last supply voltage used
+  int last_dir;   // 1 fwd, -1 rev, 0 stop, 2 brake, -2 = nothing written yet
+} channel_t;
 
-// check for start state of jumpered enables
-  uint32_t  start_state_ENA;
-  uint32_t  start_state_ENB;
-
-  uint32_t Vs_attr;  // power
-
-// frame buffer details
-  uint32_t fb_w;
-  uint32_t fb_h;
-  uint32_t row;
+typedef struct chip_state {
+  channel_t a, b;
   buffer_t framebuffer;
-
-// colors
-  rgba_t   white;
-  rgba_t   green;
-  rgba_t   background;
-  rgba_t   purple;
-  rgba_t   black;
-  rgba_t   red;
-  rgba_t   blue;
-
- // text start and postion
-  uint32_t vertical_start;
-  uint32_t position_x;
-  uint32_t position_y;
-  
-  uint8_t  speed_percent_A;
-  uint8_t  speed_percent_B;
-  uint8_t  previous_speed_percent_A;
-  uint8_t  previous_speed_percent_B;
-
-  uint8_t  drive_A_state;
-  uint8_t  drive_B_state;
-  uint8_t  previous_drive_A_state;
-  uint8_t  previous_drive_B_state;
-  
-  // motor graphics position
-  int8_t motorAphase;
-  int8_t motorBphase;
-  uint8_t motor_A_y;
-  uint8_t motor_A_x;
-  uint8_t motor_B_x;
-  uint8_t motor_B_y;
-
-// arrow graphics position
-  uint8_t motor_1_2_arrow_y ;
-
-  uint8_t motorA_right_arrow_x;
-  uint8_t motorA_left_arrow_x;
-
-  uint8_t motorB_right_arrow_x;
-  uint8_t motorB_left_arrow_x;
-
-  uint8_t bar_1_2_y;
-  uint8_t bar_left_x;
-  uint8_t bar_right_x;
-
-  timer_t timer_motorA;
-  timer_t timer_motorB;
+  uint32_t fb_w, fb_h;
+  int8_t   pin_lit[6];       // cached header pin state, -1 = not drawn
+  pin_t ena_5v, enb_5v;
+  pin_t vcc, gnd, motor_v;
+  timer_t watchdog;
 } chip_state_t;
 
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
 
-// screen functions
-static void draw_state (chip_state_t *chip);
-static void draw_board(chip_state_t *chip, uint32_t x_start,  uint32_t y_start) ;
-static void draw_line(chip_state_t *chip, uint32_t row, rgba_t color);
-static void draw_pixel(chip_state_t *chip, uint32_t x,  uint32_t y,  rgba_t color) ;
-static void draw_cog(chip_state_t *chip, uint32_t x,  uint32_t y ,int8_t phase);
+static const rgba_t C_PCB      = { 0xB8, 0x14, 0x14, 0xFF };
+static const rgba_t C_PCB_EDGE = { 0x70, 0x08, 0x08, 0xFF };
+static const rgba_t C_BLACK    = { 0x10, 0x10, 0x10, 0xFF };
+static const rgba_t C_FIN      = { 0x48, 0x48, 0x48, 0xFF };
+static const rgba_t C_BLUE     = { 0x18, 0x5C, 0xD8, 0xFF };
+static const rgba_t C_SCREW    = { 0xB4, 0xB4, 0xB4, 0xFF };
+static const rgba_t C_SLOT     = { 0x50, 0x50, 0x50, 0xFF };
+static const rgba_t C_WHITE    = { 0xF0, 0xF0, 0xF0, 0xFF };
+static const rgba_t C_PIN_OFF  = { 0xC8, 0xA0, 0x30, 0xFF };
+static const rgba_t C_PIN_ON   = { 0x40, 0xFF, 0x40, 0xFF };
+static const rgba_t C_LED_OFF  = { 0x40, 0x40, 0x40, 0xFF };
+static const rgba_t C_BAR_BG   = { 0x28, 0x28, 0x28, 0xFF };
+static const rgba_t C_FWD      = { 0x30, 0xE8, 0x30, 0xFF };
+static const rgba_t C_REV      = { 0xFF, 0xC8, 0x00, 0xFF };
+static const rgba_t C_BRAKE    = { 0xFF, 0x20, 0x20, 0xFF };
+static const rgba_t C_PWR_LED  = { 0xFF, 0x50, 0x50, 0xFF };
+static const rgba_t C_CAP      = { 0x2C, 0x2C, 0x2C, 0xFF };   // black jumper cap
+static const rgba_t C_CAP_HI   = { 0x90, 0x90, 0x90, 0xFF };   // cap highlight
 
-static void draw_right_arrow(chip_state_t *chip, uint32_t x_start,  uint32_t y_start, uint8_t wipe);
-static void draw_left_arrow(chip_state_t *chip, uint32_t x_start,  uint32_t y_start, uint8_t wipe);
+#define BAR_TOP 19
+#define BAR_H   20
 
-static void draw_rectangle(chip_state_t *chip, uint32_t x_start, uint32_t y_start, uint32_t x_len, uint32_t y_len,  rgba_t color, uint8_t fill);
-static void draw_speed(chip_state_t *chip, uint32_t x_start, uint32_t y_start, uint32_t x_len, uint32_t y_len,  rgba_t color, uint8_t fill) ;
+static void px(struct chip_state *c, int x, int y, rgba_t col) {
+  if (x < 0 || y < 0 || (uint32_t)x >= c->fb_w || (uint32_t)y >= c->fb_h) return;
+  buffer_write(c->framebuffer, ((uint32_t)y * c->fb_w + (uint32_t)x) * 4, &col, 4);
+}
 
+static void rect(struct chip_state *c, int x, int y, int w, int h, rgba_t col) {
+  for (int j = y; j < y + h; j++)
+    for (int i = x; i < x + w; i++) px(c, i, j, col);
+}
 
-// timer for graphics
-static void chip_timer_event_motorA(void *user_data);
-static void chip_timer_event_motorB(void *user_data);
+// 3x5 glyphs, drawn at 2x
+static void glyph(struct chip_state *c, int x, int y, const uint8_t rows[5], rgba_t col) {
+  for (int r = 0; r < 5; r++)
+    for (int b = 0; b < 3; b++)
+      if (rows[r] & (4 >> b)) rect(c, x + b * 2, y + r * 2, 2, 2, col);
+}
+static const uint8_t GLYPH_A[5] = { 2, 5, 7, 5, 5 };
+static const uint8_t GLYPH_B[5] = { 6, 5, 6, 5, 6 };
 
-// timer for watchdog
-static void chip_timer_event_Awatchdog(void *user_data);
-static void chip_timer_event_Bwatchdog(void *user_data);
+static void screw(struct chip_state *c, int x, int y, bool vertical_slot) {
+  rect(c, x, y, 6, 6, C_SCREW);
+  if (vertical_slot) rect(c, x + 2, y + 1, 2, 4, C_SLOT);
+  else               rect(c, x + 1, y + 2, 4, 2, C_SLOT);
+}
 
-// pin change watches
-static void chip_pin_change(void *user_data, pin_t pin, uint32_t value);
-static void chip_pin_change_PWM_A(void *user_data, pin_t pin, uint32_t value);
-static void chip_pin_change_PWM_B(void *user_data, pin_t pin, uint32_t value);
+static void draw_board(struct chip_state *c) {
+  int W = (int)c->fb_w, H = (int)c->fb_h;
+
+  // PCB with darker edge
+  rect(c, 0, 0, W, H, C_PCB_EDGE);
+  rect(c, 1, 1, W - 2, H - 2, C_PCB);
+
+  // mounting holes
+  int hx[2] = { 2, W - 5 }, hy[2] = { 2, H - 5 };
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) {
+      rect(c, hx[i], hy[j], 3, 3, C_SCREW);
+      px(c, hx[i] + 1, hy[j] + 1, C_BLACK);
+    }
+
+  // heatsink with fins
+  rect(c, 28, 2, 44, 25, C_BLACK);
+  for (int x = 29; x < 71; x += 4) rect(c, x, 4, 2, 21, C_FIN);
+  rect(c, 28, 2, 44, 2, C_FIN);
+
+  // output terminals: OUT1/OUT2 left, OUT3/OUT4 right
+  rect(c, 2, 17, 11, 24, C_BLUE);
+  screw(c, 4, 20, true);
+  screw(c, 4, 32, true);
+  rect(c, W - 13, 17, 11, 24, C_BLUE);
+  screw(c, W - 11, 20, true);
+  screw(c, W - 11, 32, true);
+
+  // channel labels
+  glyph(c, 5, 42, GLYPH_A, C_WHITE);
+  glyph(c, W - 10, 42, GLYPH_B, C_WHITE);   // clear of the ENB jumper below
+
+  // power terminal (12V GND 5V)
+  rect(c, 33, 52, 30, 14, C_BLUE);
+  for (int i = 0; i < 3; i++) screw(c, 35 + i * 9, 56, false);
+
+  // 5 V regulator + power LED
+  rect(c, 19, 50, 8, 6, C_BLACK);
+  for (int i = 0; i < 3; i++) rect(c, 20 + i * 3, 56, 1, 3, C_SCREW);
+  rect(c, 20, 61, 4, 4, C_BLACK);
+  rect(c, 21, 62, 2, 2, C_PWR_LED);
+
+  // control header ENA IN1 IN2 IN3 IN4 ENB (+ jumpers): drawn by draw_header
+  for (int i = 0; i < 6; i++) c->pin_lit[i] = -1;
+
+  // channel bar / LED surrounds
+  for (int s = 0; s < 2; s++) {
+    int x = s == 0 ? 14 : W - 20;
+    rect(c, x, BAR_TOP - 1, 6, BAR_H + 2, C_BLACK);
+    rect(c, x, BAR_TOP + BAR_H + 2, 6, 6, C_BLACK);
+  }
+}
+
+// Channel indicator: dir 1 fwd, -1 rev, 2 brake, 0 stop; pct 0..100
+static void draw_channel(channel_t *ch, int dir, int pct) {
+  struct chip_state *c = ch->chip;
+  int x = ch->side == 0 ? 15 : (int)c->fb_w - 19;
+  rgba_t col = dir == 1 ? C_FWD : dir == -1 ? C_REV : dir == 2 ? C_BRAKE : C_LED_OFF;
+  if (dir == 2) pct = 100;
+  if (dir == 0) pct = 0;
+  if (pct > 100) pct = 100;
+  int fill = (pct * BAR_H + 50) / 100;
+
+  for (int i = 0; i < BAR_H; i++)          // bar fills from the bottom
+    rect(c, x, BAR_TOP + i, 4, 1, (BAR_H - i) <= fill ? col : C_BAR_BG);
+  rect(c, x, BAR_TOP + BAR_H + 3, 4, 4, col);   // LED
+}
+
+// Control header, laid out like the real module:
+//
+//        5V              5V      <- second row only at the two ends
+//        ENA IN1 IN2 IN3 IN4 ENB
+//
+// Each EN jumper bridges ENA (or ENB) to the 5V pin next to it.
+//   fitted  -> black cap covering both pins (EN tied to 5 V)
+//   removed -> two bare pins; the EN pin lights green when enabled
+#define HDR_X 67   // left edge of the ENA pin
+#define HDR_Y 58   // top of the ENA..ENB row; the 5V row is 5 px above
+
+static void draw_pin(struct chip_state *c, int x, int y, rgba_t col) {
+  rect(c, x, y, 5, 5, C_BLACK);          // plastic housing
+  rect(c, x + 1, y + 1, 3, 3, col);      // pin
+}
+
+static void draw_header(struct chip_state *c) {
+  bool lit[6] = {
+    c->a.duty > 0, pin_read(c->a.in_a), pin_read(c->a.in_b),
+    pin_read(c->b.in_a), pin_read(c->b.in_b), c->b.duty > 0,
+  };
+  for (int i = 0; i < 6; i++) {
+    bool en_pin = (i == 0 || i == 5);
+    bool fitted = en_pin && (i == 0 ? c->a : c->b).jumper_was;
+    int8_t state = (int8_t)(lit[i] | (fitted << 1));
+    if (c->pin_lit[i] == state) continue;
+
+    int x = HDR_X + i * 5;
+    if (en_pin) {
+      rect(c, x, HDR_Y - 6, 5, 12, C_PCB);            // clear an old cap
+      draw_pin(c, x, HDR_Y - 5, C_PIN_OFF);           // 5V pin
+    }
+    draw_pin(c, x, HDR_Y, lit[i] ? C_PIN_ON : C_PIN_OFF);
+    if (fitted) {
+      rect(c, x, HDR_Y - 6, 5, 12, C_CAP);            // jumper cap
+      rect(c, x + 1, HDR_Y - 5, 3, 1, C_CAP_HI);      // highlight
+    }
+    c->pin_lit[i] = state;
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+// Jumper fitted = EN tied to the board's 5 V: always enabled, Arduino EN pin ignored
+static bool jumper_fitted(channel_t *ch) {
+  return attr_read_float(ch->jumper_attr) > 0.5f;
+}
+
+static void update_outputs(channel_t *ch) {
+  bool in_a = pin_read(ch->in_a);
+  bool in_b = pin_read(ch->in_b);
+  bool en_now = ch->jumper_was || pin_read(ch->en);
+
+  // A new state (drive or brake) is entered only while EN is high right now,
+  // then held through the low half of the PWM cycle. So when EN goes to 0
+  // first and the IN pins change one at a time afterwards (coast after a
+  // brake or a direction change), the passing IN1 != IN2 moment can never
+  // drive the motor with the old duty.
+  int dir = 0;
+  if (ch->duty > 0) {
+    int want = (in_a == in_b) ? 2 : (in_a ? 1 : -1);
+    if (en_now || ch->last_dir == want) dir = want;
+  }
+
+  float drop   = attr_read_float(ch->drop_attr);
+  if (drop < 0) drop = 0;
+  float supply = attr_read_float(ch->supply_attr) - drop;   // usable voltage
+  if (supply < 0) supply = 0;
+
+  if (dir == ch->last_dir && ch->duty == ch->last_duty && supply == ch->last_v)
+    return;  // nothing changed
+
+  float v = supply * (float)ch->duty / 100.0f;
+  if (dir == 2) {
+    // brake: both terminals at the same (full) level
+    pin_dac_write(ch->out_a, supply);
+    pin_dac_write(ch->out_b, supply);
+  } else {
+    pin_dac_write(ch->out_a, dir ==  1 ? v : 0.0f);
+    pin_dac_write(ch->out_b, dir == -1 ? v : 0.0f);
+  }
+
+  printf("L298N %s: %s %d%% (%.2f V)\n", ch->name,
+         dir == 1 ? "forward" : dir == -1 ? "reverse" : dir == 2 ? "BRAKE" : "stop",
+         ch->duty, dir == 2 ? supply : dir ? v : 0.0f);
+
+  draw_channel(ch, dir, ch->duty);
+
+  ch->last_dir  = dir;
+  ch->last_duty = ch->duty;
+  ch->last_v    = supply;
+}
+
+// EN pin edge: measure PWM high/low times
+static void on_enable_change(void *user_data, pin_t pin, uint32_t value) {
+  channel_t *ch = (channel_t *)user_data;
+  uint64_t now = get_sim_nanos();
+
+  if (ch->jumper_was) return;   // jumper fitted: the EN pin is not connected
+
+  if (value) {
+    if (ch->have_fall) ch->low_ns = now - ch->last_fall;
+    ch->last_rise = now;
+    ch->have_rise = true;
+  } else {
+    if (ch->have_rise) ch->high_ns = now - ch->last_rise;
+    ch->last_fall = now;
+    ch->have_fall = true;
+  }
+  ch->last_edge = now;
+
+  // need one full high + low period before the duty is valid
+  if (ch->high_ns && ch->low_ns) {
+    uint64_t total = ch->high_ns + ch->low_ns;
+    ch->duty = (int)((ch->high_ns * 100 + total / 2) / total);
+    update_outputs(ch);
+  }
+}
+
+// IN pin change: direction may have changed
+static void on_input_change(void *user_data, pin_t pin, uint32_t value) {
+  update_outputs((channel_t *)user_data);
+}
+
+// EN has not toggled for a while -> it is a steady level (jumper / digitalWrite)
+// Also applies the EN jumper control (checked every watchdog tick, 10 ms).
+static void check_steady(channel_t *ch, uint64_t now, bool force) {
+  bool jumper = jumper_fitted(ch);
+  if (jumper != ch->jumper_was || force) {
+    if (jumper != ch->jumper_was || jumper)
+      printf("L298N %s: EN jumper %s\n", ch->name,
+             jumper ? "ON (always enabled)" : "OFF (EN from Arduino pin)");
+    ch->jumper_was = jumper;
+    force = true;               // re-read the EN level straight away
+  }
+  if (jumper) {
+    ch->duty = 100;
+    ch->high_ns = ch->low_ns = 0;
+    ch->have_rise = ch->have_fall = false;
+    update_outputs(ch);
+    return;
+  }
+
+  if (!force && now - ch->last_edge < PWM_TIMEOUT_NS) {
+    update_outputs(ch);   // still PWM - just pick up any supply voltage change
+    return;
+  }
+  ch->duty = pin_read(ch->en) ? 100 : 0;
+  ch->high_ns = ch->low_ns = 0;
+  ch->have_rise = ch->have_fall = false;
+  update_outputs(ch);
+}
+
+static void on_watchdog(void *user_data) {
+  chip_state_t *chip = (chip_state_t *)user_data;
+  uint64_t now = get_sim_nanos();
+  check_steady(&chip->a, now, false);
+  check_steady(&chip->b, now, false);
+  draw_header(chip);
+}
+
+// ---------------------------------------------------------------------------
+
+static void channel_init(chip_state_t *chip, uint8_t side, channel_t *ch, const char *name,
+                         uint32_t supply_attr, uint32_t drop_attr, uint32_t jumper_attr,
+                         const char *en, const char *in_a, const char *in_b,
+                         const char *out_a, const char *out_b) {
+  ch->chip  = chip;
+  ch->side  = side;
+  ch->name  = name;
+  ch->en    = pin_init(en,    INPUT);
+  ch->in_a  = pin_init(in_a,  INPUT);
+  ch->in_b  = pin_init(in_b,  INPUT);
+  ch->out_a = pin_init(out_a, ANALOG);
+  ch->out_b = pin_init(out_b, ANALOG);
+  ch->supply_attr = supply_attr;
+  ch->drop_attr   = drop_attr;
+  ch->jumper_attr = jumper_attr;
+  ch->last_dir = -2;   // force first write
+
+  const pin_watch_config_t en_watch = {
+    .edge = BOTH,
+    .pin_change = on_enable_change,
+    .user_data = ch,
+  };
+  pin_watch(ch->en, &en_watch);
+
+  const pin_watch_config_t in_watch = {
+    .edge = BOTH,
+    .pin_change = on_input_change,
+    .user_data = ch,
+  };
+  pin_watch(ch->in_a, &in_watch);
+  pin_watch(ch->in_b, &in_watch);
+}
 
 void chip_init(void) {
-  printf("*** L298chip initialising...\n");
-  
-  chip_state_t *chip = malloc(sizeof(chip_state_t));
+  printf("*** L298N chip initialising...\n");
+  chip_state_t *chip = calloc(1, sizeof(chip_state_t));   // zeroed state
 
-  chip->pin_ENA = pin_init("ENA",INPUT);
-  chip->pin_IN1 = pin_init("IN1",INPUT);
-  chip->pin_IN2 = pin_init("IN2",INPUT);
- 
+  // 5 V pins for the enable jumpers (wire ENA_5V -> ENA to "fit the jumper")
+  chip->ena_5v = pin_init("ENA_5V", OUTPUT_HIGH);
+  chip->enb_5v = pin_init("ENB_5V", OUTPUT_HIGH);
 
-  chip->pin_ENB = pin_init("ENB",INPUT);
-  chip->pin_IN3 = pin_init("IN3",INPUT);
-  chip->pin_IN4 = pin_init("IN4",INPUT);
+  chip->vcc     = pin_init("VCC",     INPUT);
+  chip->gnd     = pin_init("GND",     INPUT);
+  chip->motor_v = pin_init("MOTOR_V", INPUT);
 
-
-  chip->pin_VCC = pin_init("VCC",INPUT);
-  chip->pin_GND = pin_init("GND",INPUT);
-  chip->pin_Motor_V = pin_init("Motor_V",INPUT);
-
-  // logic for detecting jumper
-  // set the 5v jumper pins to 5v
-  chip->pin_ENA_5v= pin_init("ENA_5v",OUTPUT_HIGH );
-  chip->pin_ENB_5v= pin_init("ENB_5v",OUTPUT_HIGH );
-
-  // read then ENA pin - if jumper is on - it will be high
-  chip->start_state_ENA =pin_read(chip->pin_ENA);
-  // read then ENB pin - if jumper is on - it will be high
-  chip->start_state_ENB =pin_read(chip->pin_ENB);
-
- //
-  printf( "ENA linked to 5v %d\n",chip->start_state_ENA);
-  printf( "ENB linked to 5v %d\n",chip->start_state_ENB);
- 
-  // if there is no link have to check for PWM or switching
-  chip->use_PWM_ENA= !chip->start_state_ENA;
-  chip->use_PWM_ENB= !chip->start_state_ENB;
-
-  // pwm timings
-  unsigned long  high_ENA;
-  unsigned long  low_ENA;
-  unsigned long  previous_high_ENA;
-  unsigned long  previous_low_ENA;
-  unsigned long  high_ENB;
-  unsigned long  low_ENB;
-  unsigned long  previous_high_ENB;
-  unsigned long  previous_low_ENB;
-
-  unsigned long  high_time_ENA;
-  unsigned long  low_time_ENA;
- 
-  unsigned long  high_time_ENB;
-  unsigned long  low_time_ENB;
-  
-  // Display values
-  chip->speed_percent_A=0;
-  chip->speed_percent_B=0;
-
-  // display colors
-  chip-> white      = (rgba_t) { .r = 0xff, .g = 0xff, .b = 0xff, .a = 0xff };
-  chip-> green      = (rgba_t) { .r = 0x08, .g = 0x7f, .b = 0x45, .a = 0xff };
-  chip-> background = (rgba_t) { .r = 0xf7, .g = 0xf7, .b = 0xf7, .a = 0xff };
-  chip-> purple    = (rgba_t) { .r = 0xff, .g=0x00,   .b=0xff,   .a=0xff   };
-  chip-> black    =  (rgba_t) { .r = 0x00, .g=0x00,   .b=0x00,   .a=0x00   };
-  chip-> red    =  (rgba_t) { .r = 0xff, .g=0x00,   .b=0x00,   .a=0xff   };
-  chip-> blue    =  (rgba_t) { .r = 0x00, .g=0x00,   .b=0xff,   .a=0xff   };
-  chip->row = 0;
-  // get the screen size
   chip->framebuffer = framebuffer_init(&chip->fb_w, &chip->fb_h);
-  printf("Framebuffer: fb_w=%d, fb_h=%d\n", chip->fb_w, chip->fb_h);
- 
- // settings for gears and displays
- // phase of gear display
-  chip->motorAphase=0;
-  chip->motorBphase=0;
-  // positioning
-  chip->motor_A_y=20;
-  chip->motor_A_x=113;
-  chip->motor_B_x=20;
-  chip->motor_B_y=187;
-  // arrow and speed base position
-  chip->motor_1_2_arrow_y = 70;
-  // Motor A arrow positions  relative to motor A position
-  chip->motorA_right_arrow_x =chip->motor_A_x + 40;
-  chip->motorA_left_arrow_x = chip->motor_A_x  ;
-  // Motor B arrow positions  relative to motor B position
-  chip->motorB_right_arrow_x = chip->motor_B_y +  40;
-  chip->motorB_left_arrow_x = chip->motor_B_y;
-  // bars position relative to motor
-  chip-> bar_1_2_y=  chip->motor_1_2_arrow_y + 20;
-  chip-> bar_left_x=chip->motor_A_x ;
-  chip-> bar_right_x=chip->motor_B_y ;
-   printf("Framebuffer: fb_w=%d, fb_h=%d\n", chip->fb_w, chip->fb_h);
-//  box around displays
-   draw_rectangle(chip, 101,10,75,100,chip->green ,0);
-   draw_rectangle(chip, 175,10,75,100,chip->green ,0);
-// wires top
-   draw_rectangle(chip, 21,3,130,1, chip-> white   ,0); 
-   draw_rectangle(chip, 21,4,25,5, chip-> white   ,0);
-   draw_rectangle(chip, 126,4,25,5, chip-> white  ,0);
-// wires base   
-   draw_rectangle(chip, 21,115,207,1, chip-> white  ,0);
-   draw_rectangle(chip, 21,110,25,5, chip-> white   ,0);
-   draw_rectangle(chip, 203,110,25,5, chip-> white   ,0);
-// board
-  printf("Draw the board ...\n");
-  draw_board(chip, 10,1);
-  printf("Draw the speed holders ...\n");
-  draw_speed(chip, chip-> bar_left_x,chip-> bar_1_2_y,50,15, chip-> purple  ,0);
-  draw_speed(chip, chip-> bar_right_x,chip-> bar_1_2_y,50,15, chip-> purple  ,0);
-  //Draw the cogs
-  printf("Draw the cogs ...\n");
-  draw_cog(chip, chip->motor_A_y,chip->motor_A_x,0);
-  draw_cog(chip, chip->motor_A_y,chip->motor_B_y,0);
+  printf("L298N display %d x %d\n", chip->fb_w, chip->fb_h);
+  draw_board(chip);
 
+  uint32_t supply = attr_init_float("supplyVoltage", DEFAULT_SUPPLY_V);
+  uint32_t drop   = attr_init_float("voltageDrop",   DEFAULT_DROP_V);
+  printf("L298N supply %.1f V, drop %.1f V\n",
+         attr_read_float(supply), attr_read_float(drop));
 
+  // EN jumpers: 0 = removed (default, EN driven by the Arduino), 1 = fitted
+  uint32_t jumper_a = attr_init_float("jumperENA", 0);
+  uint32_t jumper_b = attr_init_float("jumperENB", 0);
 
-const timer_config_t timer_config_Awatchdog = {
-    .callback = chip_timer_event_Awatchdog,
+  channel_init(chip, 0, &chip->a, "A", supply, drop, jumper_a, "ENA", "IN1", "IN2", "M1", "M2");
+  channel_init(chip, 1, &chip->b, "B", supply, drop, jumper_b, "ENB", "IN3", "IN4", "M3", "M4");
+
+  // initial state (picks up the jumpers straight away)
+  check_steady(&chip->a, 0, true);
+  check_steady(&chip->b, 0, true);
+  draw_header(chip);
+
+  const timer_config_t wd_config = {
+    .callback = on_watchdog,
     .user_data = chip,
   };
-  timer_t timer_Awatchdog = timer_init(&timer_config_Awatchdog);
-  timer_start(timer_Awatchdog,100000, true);
-
-const timer_config_t timer_config_Bwatchdog = {
-    .callback = chip_timer_event_Bwatchdog,
-    .user_data = chip,
-  };
-  timer_t timer_Bwatchdog = timer_init(&timer_config_Bwatchdog);
-  timer_start(timer_Bwatchdog,100000, true);
-
-
-const timer_config_t timer_config_motorA = {
-    .callback = chip_timer_event_motorA,
-    .user_data = chip,
-  };
-  chip->timer_motorA = timer_init(&timer_config_motorA);
- // timer_start(chip->timer_motorA,20000, true);
-
-const timer_config_t timer_config_motorB = {
-    .callback = chip_timer_event_motorB,
-    .user_data = chip,
-  };
-  chip->timer_motorB = timer_init(&timer_config_motorB);
- // timer_start(timer_motorB, 20000, true);
-
-
-// config for PWM A watch
-const pin_watch_config_t watch_config_PWM_A = {
-    .edge = BOTH,
-    .pin_change = chip_pin_change_PWM_A,
-    .user_data = chip
-  };
-
-// config for PWM B watch
-const pin_watch_config_t watch_config_PWM_B = {
-    .edge = BOTH,
-    .pin_change = chip_pin_change_PWM_B,
-    .user_data = chip
-  };
-
-  // PWM watches
-  printf("PWM watches ...\n");
-  pin_watch(chip->pin_ENA, &watch_config_PWM_A );
-  pin_watch(chip->pin_ENB, &watch_config_PWM_B );
-  
-  // config for other pins IN1 IN2 IN3 IN4
-  const pin_watch_config_t watch_config = {
-    .edge = BOTH,
-    .pin_change = chip_pin_change,
-    .user_data = chip
-  };
-
-  // pins watches
-  printf("pins watches ...\n");
-  pin_watch(chip->pin_IN1, &watch_config);
-  pin_watch(chip->pin_IN2, &watch_config);
-  pin_watch(chip->pin_IN3, &watch_config);
-  pin_watch(chip->pin_IN4, &watch_config);
-
-
+  chip->watchdog = timer_init(&wd_config);
+  timer_start(chip->watchdog, WATCHDOG_US, true);
 }
-
-// PWM A pin change function for watch
-void chip_pin_change_PWM_A(void *user_data, pin_t pin, uint32_t value) {
-  chip_state_t *chip = (chip_state_t*)user_data;
-  uint8_t ENA = pin_read(chip->pin_ENA);
-  // channel A using PWM
-  if (ENA){
-    chip->high_ENA = get_sim_nanos();
-    chip->low_time_ENA = chip->high_ENA - chip->low_ENA;
-  } 
-  else 
-  {
-    chip->low_ENA = get_sim_nanos();
-    chip->high_time_ENA = chip->low_ENA - chip->high_ENA ;
-  }
-  float total_ENA = chip->high_time_ENA + chip->low_time_ENA;
-  int duty_cycle_ENA = (chip->high_time_ENA / total_ENA) * 100.0;
-  chip->speed_percent_A=duty_cycle_ENA;
-  // if a change then redisplay
-  if ( chip->previous_speed_percent_A != chip->speed_percent_A)
-  {
-   // printf("chip->previous_speed_percent_A %d chip->speed_percent_A %d \n",chip->previous_speed_percent_A ,chip->speed_percent_A );
-   draw_state(chip);
-   chip->previous_speed_percent_A = chip->speed_percent_A;
-  }
-}
-
-// PWM B pin change function for watch
-void chip_pin_change_PWM_B(void *user_data, pin_t pin, uint32_t value) {
-  chip_state_t *chip = (chip_state_t*)user_data;
-  uint8_t ENB = pin_read(chip->pin_ENB);
-  // channel B using PWM
-  if (ENB){
-    chip->high_ENB= get_sim_nanos();
-    chip->low_time_ENB= chip->high_ENB- chip->low_ENB;
-  } else {
-    chip->low_ENB= get_sim_nanos();
-    chip->high_time_ENB= chip->low_ENB- chip->high_ENB;
-  }
-  float total = chip->high_time_ENB+ chip->low_time_ENB;
-  int duty_cycle_ENB = (chip->high_time_ENB / total) * 100.0;
-  chip->speed_percent_B=duty_cycle_ENB;
-  // if a change then redisplay
-  if ( chip->previous_speed_percent_B != chip->speed_percent_B  )
-  {
-   //printf("chip->previous_speed_percent_B %d chip->speed_percent_B %d \n",chip->previous_speed_percent_B ,chip->speed_percent_B );
-   draw_state(chip);
-   chip->previous_speed_percent_B = chip->speed_percent_B;
-  }
- }
-
-
-void chip_pin_change(void *user_data, pin_t pin, uint32_t value) {
-  chip_state_t *chip = (chip_state_t*)user_data;
-  uint8_t ENA = pin_read(chip->pin_ENA);
-  uint8_t ENB = pin_read(chip->pin_ENA);
-  uint8_t IN1 = pin_read(chip->pin_IN1);
-  uint8_t IN2 = pin_read(chip->pin_IN2);
-  uint8_t IN3 = pin_read(chip->pin_IN3);
-  uint8_t IN4 = pin_read(chip->pin_IN4);
- 
-  // read control for PWM used
-  // needs to change to detect held HIGH or LOW for NO PWM
-  uint8_t use_PWM_ENA= attr_read_float(chip->use_PWM_ENA);
-  uint8_t use_PWM_ENB= attr_read_float(chip->use_PWM_ENB);
-
-  if (use_PWM_ENA )
-  {
-  if ( ENA && IN1 && !IN2) chip-> drive_A_state =  0;
-  if ( ENA && !IN1 && IN2) chip-> drive_A_state =  1;
-  if ( ENA && IN1 == IN2) chip-> drive_A_state =   2;
-  if ( !ENA ) chip-> drive_A_state =               3;
-  }
-  else
-  {
-  //drive 1 states
-  if ( IN1 && !IN2) chip-> drive_A_state =  0;
-  if (!IN1 && IN2) chip->  drive_A_state =  1;
-  if ( IN1 == IN2) chip->  drive_A_state =  2;
-
-  }
-
-if (use_PWM_ENB )
-  {
-  // drive 2 states
-  if ( ENB && IN3 && !IN4) chip-> drive_B_state = 0;
-  if ( ENB && !IN3 && IN4) chip-> drive_B_state = 1;
-  if ( ENB && IN3 == IN4) chip-> drive_B_state =  2;
-  if ( !ENB ) chip-> drive_A_state =              3;
-  }
-  else
- {
-  if (IN3 && !IN4) chip-> drive_B_state = 0;
-  if ( !IN3 && IN4) chip-> drive_B_state = 1;
-  if (IN3 == IN4) chip-> drive_B_state =  2;
- }
-  draw_state(chip);
-}
-
-
-void draw_state(chip_state_t *chip) {
-  
-  //turn off the two timers
-  timer_stop(chip->timer_motorA);
-  timer_stop(chip->timer_motorB);
-
-
-
-// backwards
- if (chip-> drive_A_state == 0) 
- {
-   // remove left - place right
-    draw_right_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorA_right_arrow_x,0);
-    draw_left_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorA_left_arrow_x,1);
-
- }
- //forwards
- if (chip-> drive_A_state == 1) 
- {
-    // remove right - place left
-  draw_left_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorA_left_arrow_x,0);
-  draw_right_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorA_right_arrow_x,1);
- }
- //stopped
- if (chip-> drive_A_state == 2 || chip-> drive_A_state == 3)
- {
-  // remove left and right
-  draw_right_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorA_right_arrow_x,1);
-  draw_left_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorA_left_arrow_x,1); 
- }
-
-
-   draw_speed(chip, chip-> bar_left_x,chip-> bar_1_2_y,50,15, chip-> purple  ,chip->speed_percent_A);
-   draw_speed(chip, chip-> bar_right_x,chip-> bar_1_2_y,50,15, chip-> purple  ,chip->speed_percent_B);
-
-
- if (chip-> drive_B_state == 0)
- { 
-    // remove left - place right
-    draw_right_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorB_right_arrow_x,0);
-    draw_left_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorB_left_arrow_x,1);
- }
- if (chip-> drive_B_state == 1) 
- {
-  // remove right - place left
-  draw_right_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorB_right_arrow_x,1);
-  draw_left_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorB_left_arrow_x,0);
- }
- if (chip-> drive_B_state == 2 || chip-> drive_B_state == 3)
- {
-  // remove both arrows
-  draw_right_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorB_right_arrow_x,1);
-  draw_left_arrow(chip,chip->motor_1_2_arrow_y ,chip->motorB_right_arrow_x,1); 
- }
-  if (chip-> drive_A_state == 0 || chip-> drive_A_state == 1)
-  {
-  timer_start(chip->timer_motorA, (100 - chip->speed_percent_A) * 2400 , true);
- 
-  }
-
-   if (chip-> drive_B_state == 0 || chip-> drive_B_state == 1)
-   {
-   timer_start(chip->timer_motorB, (100 - chip->speed_percent_B) * 2400, true);
-   }
-
-}
-
-
-// graphics for motor A
-void chip_timer_event_motorA(void *user_data) {
-  chip_state_t *chip = (chip_state_t*)user_data;
-  draw_cog(chip, chip->motor_A_y,chip->motor_A_x,chip->motorAphase);
-  if ( chip-> drive_A_state == 0 )   chip->motorAphase=chip->motorAphase - 1;
-  if ( chip-> drive_A_state == 1) chip->motorAphase=chip->motorAphase + 1;
-  if (chip->motorAphase < 0) chip->motorAphase =8;
-  if (chip->motorAphase >8) chip->motorAphase = 0;
-
-}
-
-// graphics for motor B
-void chip_timer_event_motorB(void *user_data) {
-  chip_state_t *chip = (chip_state_t*)user_data;
-  draw_cog(chip, chip->motor_B_x,chip->motor_B_y,chip->motorBphase);
-  if ( chip-> drive_B_state == 0 ) chip->motorBphase=chip->motorBphase - 1;
-  if ( chip-> drive_B_state == 1) chip->motorBphase=chip->motorBphase + 1;
-  if (chip->motorBphase < 0) chip->motorBphase = 8;
-  if (chip->motorBphase > 8) chip->motorBphase = 0;
-}
-
-// watch dog A
-void chip_timer_event_Awatchdog(void *user_data) {
-  chip_state_t *chip = (chip_state_t*)user_data;
- }
-
-// watch dog B
-void chip_timer_event_Bwatchdog(void *user_data) {
-  chip_state_t *chip = (chip_state_t*)user_data;
- }
-
-void draw_line(chip_state_t *chip, uint32_t row, rgba_t color) {
-  uint32_t offset = chip->fb_w * 4 * row;
-  for (int x = 0; x < chip->fb_w * 4; x += 4) {
-    buffer_write(chip->framebuffer, offset + x, (uint8_t*)&color, sizeof(color));
-  }
-}
-
- void draw_pixel(chip_state_t *chip, uint32_t x,  uint32_t y,  rgba_t color) {
-      if (x < 0 || x >= chip->fb_w || y < 0 || y >= chip->fb_h) {
-        return;
-    }
-  uint32_t offset = chip->fb_w * 4 * y ;
-  buffer_write(chip->framebuffer, offset + x*4, (uint8_t*)&color, sizeof(color));
-
-}
-
-void draw_cog(chip_state_t *chip, uint32_t x_start,  uint32_t y_start,int8_t phase) {
-// size of our graphic
-uint8_t square_size = 50;
-uint32_t pixel_spot_data = 0;
-for (int x=x_start;x < square_size + x_start; x++)
-   {
-     for (int y=y_start;y<square_size + y_start ;y++)
-    {
-        uint32_t pixel_data = all_cogs[phase][pixel_spot_data] ;
-        rgba_t  color =
-            { 
-            .r= (pixel_data  & 0xFF000000) >> 24,
-            .g = (pixel_data & 0x00FF0000) >> 16,
-            .b = (pixel_data & 0x0000FF00) >> 8,
-            .a = (pixel_data & 0x000000FF) 
-            };
-        uint32_t offset = chip->fb_w * 4 ;  
-        buffer_write(chip->framebuffer, (offset * x) + y * 4, (uint8_t*)&color , 4); 
-        pixel_spot_data++;
-    }
-   }
-}  
-
-void draw_board(chip_state_t *chip, uint32_t x_start,  uint32_t y_start) {
-// size of our graphic
-uint8_t square_size = 100;
-uint32_t pixel_spot_data = 0;
-for (int x=x_start;x < square_size + x_start; x++)
-   {
-     for (int y=y_start;y<square_size + y_start ;y++)
-    {
-
-    // rgba_t  color1 =  rgba_t(test_pattern[pixel_spot_data] );
-      uint32_t pixel_data =  board[pixel_spot_data] ; 
-        //uint32_t pixel_data = all_cogs[pos][pixel_spot_data] ;
-        rgba_t  color =
-            { 
-            .r= (pixel_data  & 0xFF000000) >> 24,
-            .g = (pixel_data & 0x00FF0000) >> 16,
-            .b = (pixel_data & 0x0000FF00) >> 8,
-            .a = (pixel_data & 0x000000FF) 
-            };
-        
-  
-        uint32_t offset = chip->fb_w * 4 ;  
-        buffer_write(chip->framebuffer, (offset * x) + y * 4, (uint8_t*)&color , 4); 
-        pixel_spot_data++;
-    }
-   }
-} 
-
-
-
-void draw_rectangle(chip_state_t *chip, uint32_t x_start, uint32_t y_start, uint32_t x_len, uint32_t y_len,  rgba_t color, uint8_t fill) {
-  // draw the top and base lines
-  uint32_t offset = chip->fb_w * 4 * y_start;
-  uint32_t offset2 = chip->fb_w * 4 * (y_len + y_start) ;
-  for (int x = x_start * 4 ; x < x_start * 4 + x_len * 4; x += 4) {
-    buffer_write(chip->framebuffer, offset + x, (uint8_t*)&color, sizeof(color));
-    buffer_write(chip->framebuffer, offset2 + x, (uint8_t*)&color, sizeof(color));
-  }
-// draw the left and right lines
-  for (int y = y_start  ; y < y_start + y_len ; y++) {
-    buffer_write(chip->framebuffer, y * chip->fb_w * 4 + x_start * 4 , (uint8_t*)&color, sizeof(color));
-    buffer_write(chip->framebuffer, y * chip->fb_w * 4 +x_start * 4 + (x_len * 4)-4 , (uint8_t*)&color, sizeof(color));
-  }
-}
-
-
-void draw_speed(chip_state_t *chip, uint32_t x_start, uint32_t y_start, uint32_t x_len, uint32_t y_len,  rgba_t color, uint8_t percent_up) {
-  // draw the top and base lines
-  uint32_t offset = chip->fb_w * 4 * y_start;
-  uint32_t offset2 = chip->fb_w * 4 * (y_len + y_start) ;
-
-  for (int x = x_start * 4 ; x < x_start * 4 + x_len * 4; x += 4) {
-    buffer_write(chip->framebuffer, offset + x, (uint8_t*)&color, sizeof(color));
-    buffer_write(chip->framebuffer, offset2 + x, (uint8_t*)&color, sizeof(color));
-  }
-// draw the left and right lines
-  for (int y = y_start  ; y < y_start + y_len ; y++) {
-    buffer_write(chip->framebuffer, y * chip->fb_w * 4 + x_start * 4 , (uint8_t*)&color, sizeof(color));
-    buffer_write(chip->framebuffer, y * chip->fb_w * 4 +x_start * 4 + (x_len * 4)-4 , (uint8_t*)&color, sizeof(color));
-  }
- rgba_t color_black = chip->black;
- for (int y = y_start +1 ; y < y_start + y_len  ; y++) {
-
-    for ( int z= (x_start +1) * 4 ; z < (x_start) * 4 + ((x_len-1)* 4) ; z+= 4)
-    {
-    buffer_write(chip->framebuffer, y * chip->fb_w * 4 + z , (uint8_t*)&color_black , sizeof(color_black ));
-    
-    }
- }
-    rgba_t color2 = chip->white;
-    percent_up = percent_up /2;
-    //printf(" x_len %d       percent_up %d\n",x_len, percent_up);
-    for (int y = y_start +1 ; y < y_start + y_len  ; y++) {
-
-    for ( int z= (x_start +1) * 4 ; z < (x_start) * 4 + ((percent_up)* 4) ; z+= 4)
-    {
-    buffer_write(chip->framebuffer, y * chip->fb_w * 4 + z , (uint8_t*)&color2, sizeof(color2));
-    
-    }
-  }
-}
-
-void draw_right_arrow(chip_state_t *chip, uint32_t x_start,  uint32_t y_start, uint8_t wipe) {
-uint32_t pixel_spot_data = 0;
-for (int x=x_start;x < RIGHT_HEIGHT + x_start; x++)
-   {
-     for (int y=y_start;y<  RIGHT_WIDTH+ y_start ;y++)
-    {
-       uint32_t pixel_data = right_arrow[pixel_spot_data] ;
-        rgba_t  color =
-            { 
-            .r=  (pixel_data  & 0xFF000000) >> 24,
-            .g = (pixel_data & 0x00FF0000) >> 16,
-            .b = (pixel_data & 0x0000FF00) >> 8,
-            .a = (pixel_data & 0x000000FF) 
-            };
-        
-     if(wipe == 1)
-{
-  color =  chip-> black;
-}   
-        uint32_t offset = chip->fb_w * 4 ;  
-        buffer_write(chip->framebuffer, (offset * x) + y * 4, (uint8_t*)&color , 4); 
-        pixel_spot_data++;
-    }
-   }
-}  
-
-void draw_left_arrow(chip_state_t *chip, uint32_t x_start,  uint32_t y_start, uint8_t wipe) {
-uint32_t pixel_spot_data = 0;
-for (int x=x_start;x < RIGHT_HEIGHT + x_start; x++)
-   {
-     for (int y=y_start;y<  RIGHT_WIDTH+ y_start ;y++)
-    {
-        uint32_t pixel_data = left_arrow[pixel_spot_data] ;
-        rgba_t  color =
-            { 
-            .r= (pixel_data  & 0xFF000000) >> 24,
-            .g = (pixel_data & 0x00FF0000) >> 16,
-            .b = (pixel_data & 0x0000FF00) >> 8,
-            .a = (pixel_data & 0x000000FF) 
-            };
-        
-        
-if(wipe == 1)
-{
-  color =  chip-> black;
-}
-        uint32_t offset = chip->fb_w * 4 ;  
-        buffer_write(chip->framebuffer, (offset * x) + y * 4, (uint8_t*)&color , 4); 
-        pixel_spot_data++;
-    }
-   }
-}  
-
-
-
-
-
