@@ -1,5 +1,5 @@
 {
-  "name": "modulel298",
+  "name": "moduleLN298",
   "author": "Darwin WasWrong",
   "pins": [
     "ENA",
@@ -8,33 +8,53 @@
     "IN3",
     "IN4",
     "ENB",
+    "ENA_5V",
+    "ENB_5V",
+    "M1",
+    "M2",
+    "M3",
+    "M4",
     "",
-    "",
-    "5V",
+    "VCC",
     "GND",
-    "Motor V"
+    "MOTOR_V"
   ],
   "controls": [
-
-     { "id": "usePWMenA",
-      "label": "PWM USED ENA",
+    {
+      "id": "jumperENA",
+      "label": "ENA jumper (0 = off: Arduino pin, 1 = on: always enabled)",
       "type": "range",
       "min": 0,
       "max": 1,
       "step": 1
-     }
-     ,
-     { "id": "usePWMenB",
-      "label": "PWM USED ENB",
+    },
+    {
+      "id": "jumperENB",
+      "label": "ENB jumper (0 = off: Arduino pin, 1 = on: always enabled)",
       "type": "range",
       "min": 0,
       "max": 1,
       "step": 1
-     }
+    },
+    {
+      "id": "supplyVoltage",
+      "label": "Supply voltage (V)",
+      "type": "range",
+      "min": 0,
+      "max": 35,
+      "step": 0.5
+    },
+    {
+      "id": "voltageDrop",
+      "label": "Bridge voltage drop (V)",
+      "type": "range",
+      "min": 0,
+      "max": 4,
+      "step": 0.1
+    }
   ],
-    "display": {
-    "width":256,
-    "height": 128
+  "display": {
+    "width": 100,
+    "height": 70
   }
-
 }
